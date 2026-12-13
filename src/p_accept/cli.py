@@ -38,6 +38,7 @@ from p_accept.dossier import (
     extract_dossier,
 )
 from p_accept.evaluators import BaseOfflineEvaluator, CheckpointStore, create_evaluator
+from p_accept.fetchers.datasets import _pinned_source
 from p_accept.fetchers import (
     extract_candidate_topic_query,
     fetch_arxiv_references,
@@ -98,7 +99,7 @@ def lookup_venue_params(
 ) -> tuple[float, float | None, float | None]:
     """Resolve (accept_rate pi_v, noise_ratio_v, n_reviewers) from configs/venues.yaml."""
     if not venues_yaml.exists():
-        return 0.25, None, None
+        return (0.08 if venue.strip().casefold() == "nature" else 0.25), None, None
     cfg = yaml.safe_load(venues_yaml.read_text(encoding="utf-8")) or {}
     venues = cfg.get("venues") or {}
     key_map = {k.lower(): k for k in venues}
@@ -727,7 +728,15 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         if not eff_topic and ref_selection == "topic_matched":
             eff_topic = extract_candidate_topic_query(cand, max_terms=5)
         min_pages = min_pages_for_venue(args.venue)
-        existing = [path for path in refs_dir.glob("*.pdf") if is_valid_pdf(path.read_bytes(), min_pages)]
+        source_id = _pinned_source(args.venue)
+        cached = read_peer_provenance(refs_dir)
+        existing = [
+            path for path in refs_dir.glob("*.pdf")
+            if (not source_id or (
+                cached.get(path.name, {}).get("openalex_source_id") == source_id
+                and cached[path.name].get("year") == prior_yr
+            )) and is_valid_pdf(path.read_bytes(), min_pages)
+        ]
         if len(existing) < required_k:
             print(
                 f"[0/4] Auto-fetching {required_k} same-field prior-year accepted {args.venue} ({prior_yr}) papers "
@@ -749,6 +758,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     raw_refs = load_local_pdf_dir(
         refs_dir,
         venue=args.venue,
+        year=prior_yr if auto_fetched else None,
         limit=max(required_k + 5, int(args.k) + 5),
         candidate_text=cand_query_text if ref_selection == "topic_matched" else "",
         strategy=ref_selection,
