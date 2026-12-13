@@ -67,6 +67,79 @@ AUDIT_PATTERNS: dict[str, re.Pattern[str]] = {
     "url": re.compile(r"(?i)(?:https?://\S+|www\.\S+|github\.com/\S+|huggingface\.co/\S+|gitlab\.com/\S+)"),
 }
 
+# Journal metadata can appear inside a page column, not only in the margins.
+_JOURNAL_DATE = re.compile(
+    r"(?im)^[ \t]*(?:received|accepted|published(?: online)?)\b[ \t]*:?[ \t]*"
+    r"(?=\d|[A-Z][a-z]+\s+\d)[^\n]{0,38}\b(?:19|20)\d{2}\b[^\n]*$"
+)
+_JOURNAL_AUTHOR = re.compile(
+    r"(?m)^[^\n]{0,260}\b[A-Z][^\W\d_]+[ \t]+[A-Z][^\W\d_]+[¹²³⁴⁵⁶⁷⁸⁹0-9]+"
+    r"(?:\s*[,✉†‡*&]|\s+and\s+)[^\n]{0,320}$"
+)
+_JOURNAL_END = re.compile(
+    r"(?im)^(?:online content|data availability|author contributions|"
+    r"peer review information|correspondence and requests for materials|"
+    r"acknowledgements?|acknowledgments?|competing interests)\b"
+)
+_NATURE_DOI = re.compile(r"(?i)10\.1038/s41586-\d{3}-\d{4,6}-[a-z0-9]\b")
+
+
+def _journal_hidden_blocks(doc) -> dict[int, list[tuple]]:
+    """Use the same block boundaries for PDF text and rendered evidence.
+
+    Nature places the bibliography before Methods. Resume at Methods, then
+    drop end matter up to the extended figures. Never decide from citations
+    to Nature alone.
+    """
+    if not len(doc):
+        return {}
+    first = doc[0]
+    if not any(
+        b[1] < first.rect.height * 0.5 and _NATURE_DOI.search(b[4])
+        for b in first.get_text("blocks")
+    ):
+        return {}
+    hidden = {}
+    skipping = False
+    for index in range(min(len(doc), 20)):
+        page = doc[index]
+        blocks = [b for b in page.get_text("blocks") if b[6] == 0]
+        # Native article layout uses a title, author block and unlabelled abstract.
+        # Locate authors using their affiliation markers instead of a line count.
+        front_end = 0
+        if index == 0:
+            for b in blocks:
+                if b[1] < page.rect.height * 0.42 and (
+                    "✉" in b[4] or _JOURNAL_AUTHOR.search(b[4])
+                ):
+                    front_end = max(front_end, b[3])
+        masks = []
+        # Process columns independently of PDF object storage order.
+        for b in sorted(blocks, key=lambda b: (b[0] > page.rect.width * 0.49, b[1])):
+            txt = b[4].strip()
+            if index == 0:
+                if (b[1] < front_end or _NATURE_DOI.search(txt) or _JOURNAL_DATE.search(txt)
+                        or txt.lower() == "check for updates" or "✉" in txt
+                        or (b[1] > page.rect.height * 0.84 and
+                            re.search(r"(?i)university|department|institute|e-mail", txt))):
+                    masks.append(b)
+                continue
+            if re.match(r"(?i)^(?:methods|extended data fig)\b", txt):
+                skipping = False
+            if _JOURNAL_END.match(txt) or re.match(r"(?i)^references\b", txt):
+                skipping = True
+            if skipping or _JOURNAL_DATE.search(txt) or _NATURE_DOI.search(txt):
+                masks.append(b)
+        hidden[index] = masks
+    return hidden
+
+
+AUDIT_PATTERNS.update({
+    "publication_date": _JOURNAL_DATE,
+    "publication_contact": re.compile(r"(?im)^(?:peer review information|correspondence and requests for materials|check for updates)\b"),
+    "journal_doi": re.compile(r"(?im)^[ \t]*(?:doi:\s*)?10\.1038/s41586-\d{3}-\d{4,6}-[a-z0-9]\b"),
+})
+
 # Patterns stripped during sanitization
 _LINE_DROP_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"(?i)^\s*(?:published|under\s+review|preprint|accepted)\s+as\s+a\s+conference\s+paper.*$"),
@@ -193,6 +266,7 @@ def extract_pdf_text_geometry_clean(pdf_path: str | Path, max_pages: int = 20) -
         (cleaned_text, detected_metadata_authors, detected_metadata_title)
     """
     doc = pymupdf.open(str(pdf_path))
+    hidden = _journal_hidden_blocks(doc)
     meta = doc.metadata or {}
     meta_title = (meta.get("title") or "").strip()
     if not meta_title and len(doc):
@@ -259,6 +333,8 @@ def extract_pdf_text_geometry_clean(pdf_path: str | Path, max_pages: int = 20) -
             if len(b) < 7 or b[6] != 0:
                 continue
             x0, y0, x1, y1, txt = float(b[0]), float(b[1]), float(b[2]), float(b[3]), str(b[4])
+            if b in hidden.get(page_idx, ()):
+                continue
             txt_clean = txt.strip()
             if not txt_clean:
                 continue
@@ -280,7 +356,7 @@ def extract_pdf_text_geometry_clean(pdf_path: str | Path, max_pages: int = 20) -
                 if y0 > 0.65 * h and _looks_like_copyright_or_footer(txt_clean):
                     continue
             else:
-                if y1 < 0.088 * h:
+                if y1 < 0.088 * h and not (hidden and txt_clean == "Methods"):
                     continue
                 if y0 > 0.915 * h:
                     continue
@@ -541,6 +617,8 @@ def _sanitize_text_block(
     text = AUDIT_PATTERNS["venue_banner"].sub("[VENUE]", text)
     text = AUDIT_PATTERNS["venue_acronym"].sub("[VENUE]", text)
 
+    text = _JOURNAL_DATE.sub("", text)
+    text = re.sub(r"(?im)^check for updates[ \t]*$", "", text)
     # Pass 4: Scrub known author names (full names >= 5 chars, avoiding tiny 2-letter tokens)
     if known_authors:
         # Sort longest first so full names are scrubbed cleanly
@@ -553,7 +631,7 @@ def _sanitize_text_block(
             # Escape and match flexibly across whitespace
             parts = [re.escape(p) for p in author.split() if len(p) >= 2]
             if len(parts) >= 2:
-                pat = re.compile(r"\b" + r"\s+".join(parts) + r"\b", flags=re.IGNORECASE)
+                pat = re.compile(r"\b" + r"\s+".join(parts) + r"(?![^\W\d_])", flags=re.IGNORECASE)
                 text = pat.sub("[AUTHOR]", text)
 
     # Pass 5: Optionally scrub exact verbatim paper title if requested (prevents title-lookup memorization)
@@ -582,6 +660,9 @@ def audit_blinding(
         (passed: bool, findings: list[str])
     """
     findings: list[str] = []
+    for match in _JOURNAL_AUTHOR.finditer(blind_text[:1500]):
+        if "✉" in match.group() or len(re.findall(r"[A-Za-z][0-9¹²³]+", match.group())) > 1:
+            findings.append("author_leak: byline with affiliation markers")
     for name, pat in AUDIT_PATTERNS.items():
         m = pat.search(blind_text)
         if m:
@@ -593,7 +674,7 @@ def audit_blinding(
             author = author.strip()
             parts = [re.escape(p) for p in author.split() if len(p) >= 2]
             if len(parts) >= 2 and len(author) >= 6:
-                pat = re.compile(r"\b" + r"\s+".join(parts) + r"\b", flags=re.IGNORECASE)
+                pat = re.compile(r"\b" + r"\s+".join(parts) + r"(?![^\W\d_])", flags=re.IGNORECASE)
                 m = pat.search(blind_text)
                 if m:
                     findings.append(f"author_leak: matched {m.group(0)!r}")
@@ -803,12 +884,16 @@ def render_blind_page_montages(
         return []
 
     page_imgs: list[Image.Image] = []
+    hidden = _journal_hidden_blocks(doc)
     max_interior = max_montages * 4
 
     for page_idx in range(1, min(n_pages, 1 + max_interior)):
         page = doc[page_idx]
         h_pt = float(page.rect.height) or 792.0
-        blocks = page.get_text("blocks")
+        masks = hidden.get(page_idx, ())
+        blocks = [b for b in page.get_text("blocks") if b not in masks]
+        if masks and not any(b[6] == 0 and 0.09*h_pt < b[3] and b[1] < 0.91*h_pt for b in blocks):
+            continue
 
         # Check if a terminal section (Acknowledgments / References / Appendix) starts on this page
         term_y0_frac: float | None = None
@@ -829,6 +914,10 @@ def render_blind_page_montages(
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         w, h = img.size
         draw = ImageDraw.Draw(img)
+
+        for x0, y0, x1, y1, *_ in masks:
+            scale = dpi / 72
+            draw.rectangle((x0*scale-2, y0*scale-2, x1*scale+2, y1*scale+2), fill="white")
 
         # Mask running headers/footers and side margins (line numbers / marginalia)
         draw.rectangle([0, 0, w, int(0.09 * h)], fill="white")

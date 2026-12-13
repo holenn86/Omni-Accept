@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import sys
 import random
 import re
 import urllib.parse
@@ -13,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 
 from p_accept.blind import RawPaper, blind_pdf_file
 from p_accept.presets import (
@@ -310,6 +312,7 @@ def load_arch_venue_papers(
 
 
 _GENERIC_ACADEMIC_STOPWORDS: set[str] = {
+    *ENGLISH_STOP_WORDS, "enhanced", "enhancement", "ratio", "article", "published",
     "abstract", "introduction", "paper", "study", "work", "approach", "method", "methods",
     "framework", "system", "systems", "model", "models", "based", "using", "via", "novel",
     "new", "propose", "proposed", "present", "presented", "show", "shows", "demonstrate",
@@ -327,9 +330,13 @@ _GENERIC_ACADEMIC_STOPWORDS: set[str] = {
 def extract_candidate_topic_query(candidate: RawPaper, *, max_terms: int = 5) -> str:
     """Extract concise subfield/domain keywords from a candidate paper's title & abstract."""
     title_txt = (candidate.title or "").strip()
+    if max_terms <= 0:
+        return ""
     abs_txt = (candidate.abstract or candidate.raw_text[:2500] or "").strip()
-    # Weight title tokens 3x so core subfield terminology dominates
+    # Favor title terms, including compounds split by typographic dashes.
     combined = f"{title_txt} {title_txt} {title_txt} {abs_txt}"
+    combined = re.sub(r"[‐‑–—]", "-", combined)
+    combined = re.sub(r"(?i)-based\b", "", combined)
     tokens = re.findall(r"\b[A-Za-z][A-Za-z0-9\-]{2,24}\b", combined)
     counts: dict[str, float] = {}
     display_form: dict[str, str] = {}
@@ -342,8 +349,20 @@ def extract_candidate_topic_query(candidate: RawPaper, *, max_terms: int = 5) ->
         counts[low] = counts.get(low, 0.0) + weight
         if low not in display_form or (tok.isupper() and not display_form[low].isupper()):
             display_form[low] = tok
+    for word in re.findall(r"\b[A-Za-z][A-Za-z0-9\-]{2,24}\b", re.sub(r"[‐‑–—]", "-", title_txt)):
+        key = word.lower().removesuffix("-based")
+        if key in counts:
+            counts[key] += 4
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    chosen = [display_form[k] for k, _ in ranked[:max_terms]]
+    chosen: list[str] = []
+    covered: set[str] = set()
+    for token, _ in ranked:
+        if token in covered:
+            continue
+        chosen.append(display_form[token])
+        covered.update(token.split("-"))
+        if len(chosen) == max_terms:
+            break
     return " ".join(chosen)
 
 
@@ -361,6 +380,66 @@ def _reconstruct_openalex_abstract(inv_idx: dict[str, list[int]] | None) -> str:
     return " ".join(w for _, w in pos_word[:300])
 
 
+def _pinned_source(venue: str, venues_yaml: Path | None = None) -> str | None:
+    """Look up configured journal IDs; keep the Nature pin in installed builds too."""
+    import yaml
+
+    path = venues_yaml or Path(__file__).resolve().parents[3] / "configs" / "venues.yaml"
+    key = venue.strip().casefold()
+    if path.exists():
+        entries = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("venues") or {}
+        for code, entry in entries.items():
+            if key == code.casefold() and entry.get("openalex_source_id"):
+                return entry["openalex_source_id"]
+    return "S137773608" if key == "nature" else None
+
+
+def _journal_works(source: str, year: int, topic: str, headers: dict[str, str],
+                   *, oa_only: bool, target: int) -> list[dict]:
+    """Broaden keywords only, never the journal or year. No credentials in logs."""
+    filters = f"primary_location.source.id:{source},publication_year:{year},type:article"
+    if oa_only:
+        filters += ",open_access.is_oa:true"
+    terms = topic.split()
+    queries = [topic.strip()]
+    if len(terms) > 1:
+        queries.extend([" ".join(terms[:2]), *terms[:3]])
+    found: dict[str, dict] = {}
+    for query in dict.fromkeys(queries):
+        params = {"filter": filters, "per-page": "100"}
+        if query:
+            params["search"] = query
+        if key := os.getenv("OPENALEX_API_KEY"):
+            params["api_key"] = key
+        url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
+                rows = json.loads(r.read())["results"]
+            if not isinstance(rows, list):
+                raise ValueError("Unexpected response")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            status = getattr(exc, "code", None)
+            reason = f"HTTP {status}" if status else type(exc).__name__
+            action = ("check OPENALEX_API_KEY or API quota" if status in (401, 403, 429)
+                      else "check connectivity, proxy and OpenAlex service")
+            print(f"OpenAlex {reason}: {action}. Use --refs-dir for local PDFs.", file=sys.stderr)
+            break
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            loc = row.get("primary_location") or {}
+            sid = (loc.get("source") or {}).get("id") or ""
+            wid = (row.get("id") or "").rsplit("/", 1)[-1]
+            if (sid.rsplit("/", 1)[-1] == source and row.get("publication_year") == year
+                    and row.get("type") == "article" and not row.get("is_retracted")
+                    and re.fullmatch(r"W\d+", wid) and row.get("title")
+                    and not re.match(r"(?i)^(?:author correction|publisher correction|retraction note):", row["title"])):
+                found[wid] = row
+        if len(found) >= max(30, target * 3):
+            break
+    return list(found.values())
+
+
 def _resolve_primary_openalex_source(
     venue: str,
     *,
@@ -369,6 +448,8 @@ def _resolve_primary_openalex_source(
 ) -> tuple[str, str | None]:
     """Return (full_name, primary_source_id_or_None) excluding workshops/companion sub-venues."""
     full_name = _lookup_venue_full_name(venue, venues_yaml=venues_yaml)
+    if pinned := _pinned_source(venue, venues_yaml):
+        return full_name, pinned
     allow_workshop = "workshop" in venue.lower() or "workshop" in full_name.lower()
     exclude_subtrack = (
         "workshop",
@@ -433,7 +514,9 @@ def suggest_same_field_papers(
     full_name, src_id = _resolve_primary_openalex_source(venue, headers=headers, venues_yaml=venues_yaml)
     q = topic.strip()
     works: list[dict[str, Any]] = []
-    if src_id:
+    if src_id and _pinned_source(venue, venues_yaml):
+        works = _journal_works(src_id, year, topic, headers, oa_only=False, target=limit)
+    elif src_id:
         filt = f"primary_location.source.id:{src_id},publication_year:{year}"
         w_url = f"https://api.openalex.org/works?filter={urllib.parse.quote(filt)}&per-page=60"
         if q:
@@ -463,7 +546,11 @@ def suggest_same_field_papers(
             pass
 
     suggestions: list[dict[str, str]] = []
-    for w in works[:limit]:
+    for w in works:
+        if len(suggestions) >= limit:
+            break
+        if candidate_title and _matches_candidate(w.get("title") or "", candidate_title):
+            continue
         title = str(w.get("title") or "").strip()
         if not title:
             continue
@@ -488,6 +575,10 @@ def load_local_pdf_dir(
     d = Path(pdf_dir)
     all_pdfs = sorted(d.glob("*.pdf"))
     provenance = read_peer_provenance(d) if prefer_verified else {}
+    if prefer_verified and (sid := _pinned_source(venue)):
+        all_pdfs = [p for p in all_pdfs
+                    if provenance.get(p.name, {}).get("openalex_source_id") == sid
+                    and (year is None or provenance[p.name].get("year") == year)]
     priority = {"official_proceedings": 0, "arxiv_venue_verified": 0, "arxiv_preprint": 1}
     preferences = {
         path: priority.get(str(provenance.get(path.name, {}).get("provenance")), 2)
@@ -591,7 +682,9 @@ def fetch_openalex_references(
 
     # Step 2: Query OpenAlex works for that primary source + year (same-field search when topic is provided)
     works: list[dict[str, Any]] = []
-    if src_id:
+    if src_id and _pinned_source(venue, venues_yaml):
+        works = _journal_works(src_id, year, topic, headers, oa_only=True, target=count)
+    elif src_id:
         filt = f"primary_location.source.id:{src_id},publication_year:{year},open_access.is_oa:true"
         w_url = f"https://api.openalex.org/works?filter={urllib.parse.quote(filt)}&per-page={min(100, max(50, count * 5))}"
         if topic.strip():
@@ -614,6 +707,9 @@ def fetch_openalex_references(
         except Exception:
             works = []
 
+    pinned = _pinned_source(venue, venues_yaml)
+    if pinned and _seen is None:
+        _seen = set()
     # Step 3: Rank by same-field TF-IDF similarity when candidate_text is given (rejecting apples-to-pears off-topic papers!)
     query_doc = (candidate_text or "").strip()
     if query_doc and works:
@@ -628,8 +724,9 @@ def fetch_openalex_references(
                 sims = (mat[0] @ mat[1:].T).toarray().ravel()
                 scored = sorted(zip(sims, works), key=lambda t: float(t[0]), reverse=True)
                 works = [w for s, w in scored if float(s) >= float(min_similarity)]
-            except Exception:
-                pass
+            except ValueError:
+                if pinned:
+                    works = []
     elif not topic.strip():
         # Unbiased shuffle only when user explicitly requested venue-wide random sampling (no candidate/topic)
         rng = random.Random(seed)
@@ -652,6 +749,9 @@ def fetch_openalex_references(
         best_oa = w.get("best_oa_location") or {}
         if best_oa.get("pdf_url"):
             cand_urls.append(str(best_oa["pdf_url"]))
+        if pinned and (primary_pdf := (w.get("primary_location") or {}).get("pdf_url")):
+            if primary_pdf not in cand_urls:
+                cand_urls.append(primary_pdf)
         for loc in w.get("locations") or []:
             if isinstance(loc, dict) and loc.get("pdf_url"):
                 u = str(loc["pdf_url"])
@@ -694,12 +794,17 @@ def fetch_openalex_references(
             }, provenance):
                 continue
             keys.update(paper_identity_keys(resolved))
+        if pinned:
+            provenance[dest.name]["openalex_source_id"] = pinned
         if dest not in saved:
             saved.append(dest)
             if _seen is not None:
                 _seen.update(keys)
     if saved:
         write_peer_provenance(out, provenance)
+    if pinned and len(saved) < count:
+        print(f"{venue} {year}: {len(works)} relevant records, {len(saved)}/{count} valid PDFs. "
+              "Journal and year filters retained. Supply missing peers via --refs-dir.", file=sys.stderr)
     return saved[:count]
 
 
@@ -802,7 +907,8 @@ def fetch_open_access_peers(
             candidate_text=fallback_text, min_similarity=min_similarity, seed=seed,
             venues_yaml=venues_yaml, _seen=seen, _candidate_title=candidate_title,
         ))
-    if len(saved) < k:
+    # A venue mention in an arXiv query does not prove journal publication.
+    if len(saved) < k and not _pinned_source(venue, venues_yaml):
         try:
             saved.extend(fetch_arxiv_references(
                 venue, year, out_dir, count=k - len(saved), topic=topic,
