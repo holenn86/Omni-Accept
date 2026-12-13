@@ -37,7 +37,9 @@
 - **KV 缓存独立分维评审、双向换位对抗与持久化缓存：** 默认采用 **单次读入→KV 缓存分叉（Read-Then-Fork）** 独立评估 6 个维度（杜绝模型跨维度“端水平衡”且复用前缀缓存），阶段 C 并行执行 **双向 `A/B + B/A` 换位正反辩护裁决**（彻底消除顺序偏置），并通过内容哈希持久化缓存参考论文档案（`~/.cache/p-accept/eval_cache.jsonl`），修改草稿后复测仅需 ~60–90 秒。
 - **高分论文自动触发第二阶段（最佳论文 + Oral / 提名论文并行对比）：** 当第一阶段达到 **Accept（建议录用）** 或 **Strong Accept（强烈推荐）** 时，P-Accept 会提示该论文具有较高录用机会，并自动复用相同的并行盲审流程，额外对比 **10 篇独立的顶档录用论文（AI 顶会包含 3 篇官方最佳/杰出/提名奖论文 + 7 篇同领域 Oral/Spotlight；无 Oral 档位的体系结构/系统顶会如 `ISCA`、`MICRO`、`ASPLOS`、`HPCA` 则优先汇总本会及最相近姊妹顶会的官方最佳论文与 Best Paper Nominee 凑足 10 篇）**，并施加更强的跨年高分门槛惩罚，给出论文在录用论文中的**录用论文内得分（Accepted Score）**——且**绝不修改第一阶段的录用概率**（可用 `--oral-awards` 调整最佳论文数量、`--no-oral` 跳过，或用 `--oral-refs-dir` 指定本地文件夹）。
 - **代码级反偷工减料协议锁（Protocol Guard）：** 从底层代码严格强制执行标准评测流程（至少 `K >= 10` 篇去重有效的同领域参考论文、`M >= 3` 轮置换、视觉审计、独立分维与双向换位对抗全开）——AI Agent 未经用户明确许可（`--allow-nonstandard-protocol`）无法擅自缩减参考论文数量或跳过任何环节，且每份 PDF/Markdown/JSON 报告首页均带有防篡改的**协议合规回执（Protocol Compliance Receipt）**。
-- **任意会议通用：** 内置 **18 个主流顶会配置**（`configs/venues.yaml`：`ICLR`、`NeurIPS`、`ICML`、`CVPR`、`ACL`、`ISCA`、`ASPLOS`、`MICRO`、`HPCA`、`DAC`、`ASP-DAC`、`DATE`、`ICCAD`、`OSDI`、`SOSP`、`SIGMOD`、`CHI`、`CCS`），并支持通过 `--accept-rate` 一键评估任意自定义会议或期刊，内置跨年新近度漂移修正与致命伤档位拦截。
+- **支持任意会议或期刊：** 内置 **18 个主流顶会配置**（`configs/venues.yaml`：`ICLR`、`NeurIPS`、`ICML`、`CVPR`、`ACL`、`ISCA`、`ASPLOS`、`MICRO`、`HPCA`、`DAC`、`ASP-DAC`、`DATE`、`ICCAD`、`OSDI`、`SOSP`、`SIGMOD`、`CHI`、`CCS`）和 **12 本传感相关期刊**（`NC`、`CP`、`PRL`、`PRApplied`、`CE`、`QST`、`PRQuantum`、`Optica`、`TMTT`、`TIM`、`JSEN`、`SNA`），并支持通过 `--accept-rate` 一键评估任意自定义会议或期刊，内置跨年新近度漂移修正与致命伤档位拦截。
+  - 例如 `--venue CP` 对应 Communications Physics。程序按期刊全名检索 OpenAlex，也可通过 `--refs-dir` 指定本地参考论文。期刊配置不含预置论文库。
+  - QST（25%）、TMTT（26.1%）和 JSEN（25%）采用期刊公布的录用率，来源见 `configs/venues.yaml`。其余 9 本沿用通用假设值 0.25，可用 `--accept-rate` 覆盖。预测结果取决于先验假设。
 
 ---
 
