@@ -145,3 +145,67 @@ venues:
     default_accept_rate: 0.190
     noise_ratio_v: 2.20
     n_reviewers: 4.5
+
+  # Sensing journals use the existing OpenAlex / local reference workflow.
+  # Only entries with a source URL have a publisher-reported rate.
+  # Otherwise 0.25 is the CLI fallback, not a measured rate. Override with --accept-rate.
+  NC:
+    full_name: "Nature Communications"
+    domain: "multidisciplinary"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  CP:
+    full_name: "Communications Physics"
+    domain: "physics"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  PRL:
+    full_name: "Physical Review Letters"
+    domain: "physics"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  PRApplied:
+    full_name: "Physical Review Applied"
+    domain: "applied_physics"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  CE:
+    full_name: "Communications Engineering"
+    domain: "engineering"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  QST:
+    full_name: "Quantum Science and Technology"
+    domain: "quantum_sensing"
+    open_review: false
+    default_accept_rate: 0.250  # https://iopscience.iop.org/journal/2058-9565/page/About-the-journal (direct submissions, final decisions)
+  PRQuantum:
+    full_name: "PRX Quantum"
+    domain: "quantum_information"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  Optica:
+    full_name: "Optica"
+    domain: "optics"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  TMTT:
+    full_name: "IEEE Transactions on Microwave Theory and Techniques"
+    domain: "microwave_engineering"
+    open_review: false
+    default_accept_rate: 0.261  # https://mtt.org/publications/t-mtt/
+  TIM:
+    full_name: "IEEE Transactions on Instrumentation and Measurement"
+    domain: "instrumentation"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+  JSEN:
+    full_name: "IEEE Sensors Journal"
+    domain: "sensors"
+    open_review: false
+    default_accept_rate: 0.250  # https://ieee-sensors.org/ieee-sensors-journal/
+  SNA:
+    full_name: "Sensors and Actuators A: Physical"
+    domain: "sensors"
+    open_review: false
+    default_accept_rate: 0.250  # Unverified prior (CLI fallback)
