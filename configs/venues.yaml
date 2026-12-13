@@ -209,3 +209,12 @@ venues:
     domain: "sensors"
     open_review: false
     default_accept_rate: 0.250  # Unverified prior (CLI fallback)
+
+  Nature:
+    full_name: "Nature"
+    domain: "multidisciplinary"
+    open_review: false
+    openalex_source_id: "S137773608"  # ISSN 0028-0836, 1476-4687
+    # Approximate overall share of submissions, not a year-specific statistic.
+    # https://www.nature.com/nature/for-authors/editorial-criteria-and-processes
+    default_accept_rate: 0.08
